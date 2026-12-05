@@ -35,6 +35,14 @@ elseif ($page == "reports") {
     include "pages/reports.php";
 
 }
+elseif ($page == "expenses") {
+
+    include "pages/expenses.php";
+
+}
+elseif ($page == "sales") {
+    include "pages/sales.php";
+}
 else {
 
     include "pages/dashboard.php";

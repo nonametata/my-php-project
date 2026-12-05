@@ -2,6 +2,9 @@
 require_once "config/database.php";
 require_once "includes/jdf.php";
 
+// هدف سالانه هر قطعه
+$TARGET = 13000;
+
 // دریافت قطعات
 $parts = $pdo->query("
     SELECT *
@@ -12,8 +15,7 @@ $parts = $pdo->query("
 // دریافت موجودی برای هر قطعه و مرحله
 $inventory_data = [];
 $total_by_part = [];
-$progress_data = [];
-$bottlenecks = [];
+$last_two_quantity_by_part = [];
 
 foreach ($parts as $part) {
     $stmt = $pdo->prepare("
@@ -21,6 +23,7 @@ foreach ($parts as $part) {
             operations.id AS operation_id,
             operations.name AS operation_name,
             operations.step_order,
+            operations.weight_factor,
             COALESCE(inventory_stage.quantity, 0) AS quantity
         FROM operations
         LEFT JOIN inventory_stage 
@@ -30,37 +33,22 @@ foreach ($parts as $part) {
         ORDER BY operations.step_order ASC
     ");
     $stmt->execute([$part['id']]);
-    $inventory_data[$part['id']] = $stmt->fetchAll();
+    $ops = $stmt->fetchAll();
+    $inventory_data[$part['id']] = $ops;
     
-    // محاسبه مجموع
     $total = 0;
-    $max_qty = 0;
-    $bottleneck_step = '';
-    $steps_with_stock = 0;
-    $total_steps = count($inventory_data[$part['id']]);
+    $total_steps = count($ops);
+    $last_two_quantity = 0;
     
-    foreach ($inventory_data[$part['id']] as $op) {
+    foreach ($ops as $index => $op) {
         $total += $op['quantity'];
-        if ($op['quantity'] > $max_qty) {
-            $max_qty = $op['quantity'];
-            $bottleneck_step = $op['operation_name'];
-        }
-        if ($op['quantity'] > 0) {
-            $steps_with_stock++;
+        if ($index >= $total_steps - 2) {
+            $last_two_quantity += $op['quantity'];
         }
     }
     
     $total_by_part[$part['id']] = $total;
-    $bottlenecks[$part['id']] = [
-        'name' => $bottleneck_step,
-        'quantity' => $max_qty
-    ];
-    
-    $progress_data[$part['id']] = [
-        'percent' => ($total_steps > 0) ? round(($steps_with_stock / $total_steps) * 100) : 0,
-        'steps_with_stock' => $steps_with_stock,
-        'total_steps' => $total_steps
-    ];
+    $last_two_quantity_by_part[$part['id']] = $last_two_quantity;
 }
 
 // آماده مونتاژ (آخرین مرحله هر قطعه)
@@ -81,85 +69,129 @@ foreach ($parts as $part) {
     $last->execute([$part['id']]);
     $ready[$part['id']] = $last->fetch();
 }
+
+// بیشترین آماده مونتاژ
+$max_ready = 0;
+$max_ready_part = '';
+foreach ($ready as $part_id => $data) {
+    if ($data['quantity'] > $max_ready) {
+        $max_ready = $data['quantity'];
+        foreach ($parts as $part) {
+            if ($part['id'] == $part_id) {
+                $max_ready_part = $part['name'];
+                break;
+            }
+        }
+    }
+}
+
+// ===== دریافت قطعات نهایی =====
+$final_parts = $pdo->query("
+    SELECT * FROM final_parts 
+    ORDER BY id
+")->fetchAll();
+
+// ===== دریافت پیام موفقیت =====
+$success_msg = '';
+if (isset($_GET['success']) && isset($_GET['msg'])) {
+    $success_msg = htmlspecialchars(urldecode($_GET['msg']));
+}
 ?>
 
 <style>
-/* استایل‌های جدید برای موجودی */
-.inventory-summary {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 15px;
-    margin-bottom: 30px;
+.inventory-page h1 {
+    margin-bottom: 5px;
 }
 
-.summary-card {
+.inventory-page .sub {
+    color: #9ca3af;
+    font-size: 14px;
+    margin-bottom: 25px;
+}
+
+.ready-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 20px;
+    margin-bottom: 40px;
+}
+
+.ready-card {
     background: #1b2420;
-    padding: 20px;
-    border-radius: 12px;
+    padding: 25px;
+    border-radius: 16px;
     text-align: center;
     border: 1px solid rgba(255,255,255,0.05);
 }
 
-.summary-card .number {
-    font-size: 32px;
-    font-weight: bold;
-    color: #34d399;
-    margin: 10px 0;
+.ready-card h3 {
+    margin: 0 0 5px;
+    font-size: 18px;
+    color: #d1d5db;
 }
 
-.summary-card .label {
-    color: #9ca3af;
+.ready-number {
+    font-size: 48px;
+    font-weight: bold;
+    color: #34d399;
+    margin: 5px 0;
+}
+
+.ready-card .label {
+    color: #6b7280;
     font-size: 13px;
 }
 
-.summary-card .icon {
-    font-size: 28px;
+.progress-section {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(255,255,255,0.05);
 }
 
 .progress-bar-container {
     width: 100%;
-    height: 8px;
+    height: 6px;
     background: #101513;
     border-radius: 4px;
-    margin-top: 10px;
     overflow: hidden;
 }
 
 .progress-fill {
     height: 100%;
-    background: linear-gradient(90deg, #22c55e, #34d399);
     border-radius: 4px;
     transition: width 0.5s ease;
 }
 
-.progress-text {
+.progress-fill.green {
+    background: linear-gradient(90deg, #22c55e, #34d399);
+}
+
+.progress-fill.yellow {
+    background: linear-gradient(90deg, #f59e0b, #fbbf24);
+}
+
+.progress-fill.red {
+    background: linear-gradient(90deg, #dc2626, #f87171);
+}
+
+.progress-info {
     display: flex;
     justify-content: space-between;
     font-size: 12px;
-    color: #9ca3af;
-    margin-top: 5px;
+    color: #6b7280;
+    margin-top: 4px;
 }
 
-.bottleneck-warning {
-    background: #7f1d1d;
-    padding: 8px 12px;
-    border-radius: 6px;
-    font-size: 12px;
-    color: #fca5a5;
-    margin-top: 8px;
-    display: inline-block;
+.progress-info .num {
+    color: #d1d5db;
 }
 
-.step-highlight {
-    border-right: 4px solid #22c55e !important;
-}
-
-.step-warning {
-    border-right: 4px solid #f59e0b !important;
-}
-
-.step-danger {
-    border-right: 4px solid #dc2626 !important;
+.part-flow {
+    background: #1b2420;
+    border-radius: 14px;
+    padding: 20px 24px;
+    margin-bottom: 20px;
+    border: 1px solid rgba(255,255,255,0.05);
 }
 
 .part-flow-header {
@@ -167,184 +199,328 @@ foreach ($parts as $part) {
     justify-content: space-between;
     align-items: center;
     margin-bottom: 15px;
+    flex-wrap: wrap;
+    gap: 10px;
 }
 
 .part-flow-header h2 {
     margin: 0;
+    font-size: 18px;
+    color: #e5e7eb;
 }
 
-.part-stats {
-    display: flex;
-    gap: 20px;
-    font-size: 13px;
+.part-flow-header .total {
+    font-size: 14px;
     color: #9ca3af;
 }
 
-.part-stats span {
-    background: #101513;
-    padding: 5px 12px;
-    border-radius: 6px;
-}
-
-.part-stats .count {
+.part-flow-header .total .num {
     color: #34d399;
     font-weight: bold;
 }
 
-@media(max-width: 800px) {
-    .inventory-summary {
+/* ===== مراحل ===== */
+.steps {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.step {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: #101513;
+    padding: 10px 16px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: 0.2s;
+    border-right: 3px solid transparent;
+}
+
+.step:hover {
+    background: #1a2420;
+}
+
+.step.has-stock {
+    border-right-color: #22c55e;
+    background: #0a1a12;
+}
+
+.step.has-stock:hover {
+    background: #0f2418;
+}
+
+.step .name {
+    font-size: 14px;
+    color: #d1d5db;
+}
+
+.step .name .badge {
+    font-size: 11px;
+    color: #6b7280;
+    font-weight: normal;
+}
+
+.step .name .tag {
+    font-size: 10px;
+    padding: 1px 8px;
+    border-radius: 10px;
+    margin-right: 5px;
+}
+
+.step .name .tag.kashsh {
+    background: #7f1d1d;
+    color: #fca5a5;
+}
+
+.step .name .tag.barghoo {
+    background: #1a1a2e;
+    color: #a5b4fc;
+}
+
+.step .qty {
+    font-size: 15px;
+    font-weight: bold;
+    color: #6b7280;
+}
+
+.step .qty.has {
+    color: #34d399;
+}
+
+/* ===== قطعات نهایی ===== */
+.final-parts-section {
+    background: #1b2420;
+    border-radius: 14px;
+    padding: 20px 24px;
+    margin-top: 30px;
+    border: 1px solid rgba(255,255,255,0.05);
+}
+
+.final-parts-section .section-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 15px;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.final-parts-section .section-header h2 {
+    margin: 0;
+    font-size: 18px;
+    color: #e5e7eb;
+}
+
+.final-parts-section .section-header .actions {
+    display: flex;
+    gap: 10px;
+}
+
+.final-parts-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+}
+
+.final-parts-table th {
+    text-align: right;
+    padding: 10px 12px;
+    color: #9ca3af;
+    font-weight: 600;
+    border-bottom: 1px solid #26342d;
+}
+
+.final-parts-table td {
+    padding: 8px 12px;
+    border-bottom: 1px solid rgba(255,255,255,0.04);
+    color: #d1d5db;
+}
+
+.final-parts-table tr:hover td {
+    background: #101513;
+}
+
+.final-parts-table .qty {
+    font-weight: 600;
+    color: #34d399;
+}
+
+.final-parts-table .qty.low {
+    color: #f87171;
+}
+
+.final-parts-table .qty.medium {
+    color: #f59e0b;
+}
+
+.final-parts-table .edit-btn {
+    background: #2d3748;
+    border: none;
+    color: #9ca3af;
+    padding: 2px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+}
+
+.final-parts-table .edit-btn:hover {
+    background: #374151;
+    color: white;
+}
+
+.final-parts-table .qty-input {
+    width: 80px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: 1px solid #26342d;
+    background: #101513;
+    color: white;
+    font-size: 14px;
+}
+
+.final-parts-table .save-btn {
+    background: #25c45a;
+    border: none;
+    padding: 4px 12px;
+    border-radius: 4px;
+    color: #102018;
+    font-weight: bold;
+    cursor: pointer;
+    font-size: 12px;
+}
+
+.final-parts-table .save-btn:hover {
+    background: #1fa653;
+}
+
+.final-parts-table .cancel-btn {
+    background: #374151;
+    border: none;
+    padding: 4px 12px;
+    border-radius: 4px;
+    color: white;
+    cursor: pointer;
+    font-size: 12px;
+}
+
+.final-parts-table .cancel-btn:hover {
+    background: #4b5563;
+}
+
+.final-parts-table .empty-row td {
+    text-align: center;
+    color: #6b7280;
+    padding: 30px 0;
+}
+
+@media(max-width: 1000px) {
+    .ready-grid {
         grid-template-columns: repeat(2, 1fr);
-    }
-    
-    .part-flow-header {
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 10px;
-    }
-    
-    .part-stats {
-        flex-wrap: wrap;
-        gap: 10px;
     }
 }
 
-@media(max-width: 500px) {
-    .inventory-summary {
+@media(max-width: 600px) {
+    .ready-grid {
         grid-template-columns: 1fr;
+    }
+    .part-flow-header {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+    .step {
+        flex-wrap: wrap;
+        gap: 5px;
+    }
+    .final-parts-table {
+        font-size: 12px;
+    }
+    .final-parts-table td,
+    .final-parts-table th {
+        padding: 6px 8px;
+    }
+    .final-parts-table .qty-input {
+        width: 60px;
     }
 }
 </style>
 
 <div class="main">
     <div class="card inventory-page">
-        <h1>📊 کنترل جریان تولید</h1>
-        <p>وضعیت لحظه‌ای قطعات در مراحل تولید</p>
         
-        <?php if (isset($_GET['success'])): ?>
-            <div style="background:#064e3b;padding:15px;border-radius:8px;margin-bottom:20px;color:#34d399;border-right:4px solid #34d399;">
-                ✅ <?= htmlspecialchars($_GET['msg'] ?? 'عملیات با موفقیت انجام شد') ?>
+        <h1>📊 کنترل جریان تولید</h1>
+        <div class="sub">وضعیت لحظه‌ای قطعات در مراحل تولید</div>
+        
+        <!-- نمایش پیام موفقیت -->
+        <?php if ($success_msg): ?>
+            <div style="background:#064e3b;padding:12px 18px;border-radius:8px;margin-bottom:20px;color:#34d399;border-right:4px solid #34d399;">
+                ✅ <?= $success_msg ?>
             </div>
         <?php endif; ?>
         
-        <!-- خلاصه آماری -->
-        <div class="inventory-summary">
-            <div class="summary-card">
-                <div class="icon">🏭</div>
-                <div class="number"><?= count($parts) ?></div>
-                <div class="label">قطعه در حال تولید</div>
-            </div>
-            <div class="summary-card">
-                <div class="icon">📦</div>
-                <div class="number"><?= number_format(array_sum($total_by_part)) ?></div>
-                <div class="label">مجموع موجودی</div>
-            </div>
-            <div class="summary-card">
-                <div class="icon">✅</div>
-                <div class="number">
-                    <?php 
-                    $ready_count = 0;
-                    foreach ($ready as $r) {
-                        if ($r['quantity'] > 0) $ready_count++;
-                    }
-                    echo $ready_count;
-                    ?>
-                </div>
-                <div class="label">قطعه آماده مونتاژ</div>
-            </div>
-            <div class="summary-card">
-                <div class="icon">⚠️</div>
-                <div class="number" style="color:#f59e0b;">
-                    <?php 
-                    $warning_count = 0;
-                    foreach ($bottlenecks as $b) {
-                        if ($b['quantity'] > 0) $warning_count++;
-                    }
-                    echo $warning_count;
-                    ?>
-                </div>
-                <div class="label">گلوگاه تولید</div>
-            </div>
-        </div>
-        
-        <!-- آماده مونتاژ -->
-        <h2>🔩 آماده مونتاژ</h2>
+        <!-- ===== آماده مونتاژ ===== -->
         <div class="ready-grid">
-            <?php foreach ($parts as $part): ?>
+            <?php foreach ($parts as $part): 
+                $last_two = $last_two_quantity_by_part[$part['id']];
+                $percent = ($last_two > 0) ? min(round(($last_two / $TARGET) * 100, 1), 100) : 0;
+                $color = ($percent >= 80) ? 'green' : (($percent >= 40) ? 'yellow' : 'red');
+            ?>
                 <div class="ready-card">
                     <h3><?= htmlspecialchars($part['name']); ?></h3>
                     <div class="ready-number">
                         <?= number_format($ready[$part['id']]['quantity'] ?? 0); ?>
                     </div>
-                    <span>عدد آماده</span>
+                    <div class="label">عدد آماده مونتاژ</div>
                     
-                    <!-- نوار پیشرفت -->
-                    <div class="progress-bar-container">
-                        <div class="progress-fill" style="width: <?= $progress_data[$part['id']]['percent']; ?>%;"></div>
-                    </div>
-                    <div class="progress-text">
-                        <span><?= $progress_data[$part['id']]['steps_with_stock']; ?>/<?= $progress_data[$part['id']]['total_steps']; ?> مرحله</span>
-                        <span><?= $progress_data[$part['id']]['percent']; ?>%</span>
+                    <div class="progress-section">
+                        <div class="progress-bar-container">
+                            <div class="progress-fill <?= $color; ?>" style="width: <?= $percent; ?>%;"></div>
+                        </div>
+                        <div class="progress-info">
+                            <span>دو مرحله آخر: <span class="num"><?= number_format($last_two); ?></span></span>
+                            <span><?= $percent; ?>% از <?= number_format($TARGET) ?></span>
+                        </div>
                     </div>
                 </div>
             <?php endforeach; ?>
         </div>
         
-        <!-- جریان تولید -->
-        <h2 class="flow-title">🏭 جریان تولید قطعات</h2>
+        <!-- ===== جریان تولید ===== -->
+        <h2 style="margin-bottom:20px;">🏭 جریان تولید قطعات</h2>
         
         <?php foreach ($parts as $part): 
-            $has_bottleneck = ($bottlenecks[$part['id']]['quantity'] > 0);
+            $total = $total_by_part[$part['id']];
         ?>
             <div class="part-flow">
                 <div class="part-flow-header">
                     <h2><?= htmlspecialchars($part['name']); ?></h2>
-                    <div class="part-stats">
-                        <span>📦 مجموع: <span class="count"><?= number_format($total_by_part[$part['id']]); ?></span></span>
-                        <span>📊 پیشرفت: <span class="count"><?= $progress_data[$part['id']]['percent']; ?>%</span></span>
-                        <?php if ($has_bottleneck): ?>
-                            <span style="color:#f59e0b;">⚠️ گلوگاه: <?= htmlspecialchars($bottlenecks[$part['id']]['name']); ?></span>
-                        <?php endif; ?>
+                    <div class="total">
+                        مجموع موجودی: <span class="num"><?= number_format($total) ?></span>
                     </div>
                 </div>
                 
                 <div class="steps">
                     <?php 
-                    $max_qty = 0;
-                    foreach ($inventory_data[$part['id']] as $op) {
-                        if ($op['quantity'] > $max_qty) {
-                            $max_qty = $op['quantity'];
-                        }
-                    }
-                    
-                    foreach ($inventory_data[$part['id']] as $op): 
-                        $active = ($op['quantity'] > 0) ? "active-step" : "";
+                    foreach ($inventory_data[$part['id']] as $op):
+                        $has_qty = ($op['quantity'] > 0);
+                        $stock_class = $has_qty ? 'has-stock' : '';
                         
-                        // تعیین رنگ بر اساس مقدار
-                        $step_class = "";
-                        if ($op['quantity'] > 0 && $op['quantity'] == $max_qty && $max_qty > 0) {
-                            $step_class = "step-warning"; // گلوگاه
-                        } elseif ($op['quantity'] > 0) {
-                            $step_class = "step-highlight";
+                        $factor_label = '';
+                        if ($op['weight_factor'] == 3) {
+                            $factor_label = '<span class="tag kashsh">🔥 کشش</span>';
+                        } elseif ($op['weight_factor'] == 2) {
+                            $factor_label = '<span class="tag barghoo">⚡ برقو</span>';
                         }
-                        
-                        // هشدار برای موجودی صفر در مراحل میانی
-                        $is_middle = ($op['step_order'] > 1 && $op['step_order'] < count($inventory_data[$part['id']]));
-                        $show_warning = ($is_middle && $op['quantity'] == 0 && $total_by_part[$part['id']] > 0);
                     ?>
-                        <div class="step <?= $active; ?> <?= $step_class; ?>">
-                            <div class="step-name">
+                        <div class="step <?= $stock_class ?>" 
+                             onclick="location.href='pages/mold_detail.php?operation_id=<?= $op['operation_id'] ?>'">
+                            <div class="name">
                                 <?= htmlspecialchars($op['operation_name']); ?>
-                                <span style="font-size:12px;color:#9ca3af;font-weight:normal;">
-                                    (مرحله <?= $op['step_order']; ?>)
-                                </span>
-                                <?php if ($op['quantity'] > 0): ?>
-                                    <span style="font-size:14px;color:#34d399;"> ✅</span>
-                                <?php endif; ?>
-                                <?php if ($show_warning): ?>
-                                    <span style="font-size:12px;color:#f87171;"> ⚠️ مرحله خالی</span>
-                                <?php endif; ?>
+                                <span class="badge">(مرحله <?= $op['step_order'] ?>)</span>
+                                <?= $factor_label ?>
                             </div>
-                            <div class="step-count" style="<?= $op['quantity'] > 0 ? 'color:#34d399;' : ($show_warning ? 'color:#f87171;' : '') ?>">
+                            <div class="qty <?= $has_qty ? 'has' : '' ?>">
                                 <?= number_format($op['quantity']); ?>
                             </div>
                         </div>
@@ -352,5 +528,108 @@ foreach ($parts as $part) {
                 </div>
             </div>
         <?php endforeach; ?>
+        
+        <!-- ===== قطعات نهایی ===== -->
+        <div class="final-parts-section">
+            <div class="section-header">
+                <h2>📦 قطعات نهایی و موجودی</h2>
+                <div class="actions">
+                    <a href="pages/sales.php" class="btn btn-sm btn-primary" style="text-decoration:none;padding:6px 16px;">
+                        💰 ثبت فروش
+                    </a>
+                    <button class="btn btn-sm btn-outline" onclick="location.reload()" style="padding:6px 16px;">
+                        🔄
+                    </button>
+                </div>
+            </div>
+            
+            <table class="final-parts-table">
+                <thead>
+                    <tr>
+                        <th style="width:30px;">#</th>
+                        <th style="text-align:right;">نام قطعه</th>
+                        <th style="text-align:center;">موجودی</th>
+                        <th style="text-align:center;">حداقل موجودی</th>
+                        <th style="text-align:center;">واحد</th>
+                        <th style="text-align:center;">عملیات</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php if (count($final_parts) > 0): ?>
+                        <?php foreach ($final_parts as $index => $part): 
+                            $qty_class = ($part['quantity'] <= $part['min_stock'] && $part['min_stock'] > 0) ? 'low' : (($part['quantity'] < 10) ? 'medium' : '');
+                            $editing = isset($_GET['edit']) && $_GET['edit'] == $part['id'];
+                        ?>
+                            <tr>
+                                <td><?= $index + 1 ?></td>
+                                <td><strong><?= htmlspecialchars($part['name']) ?></strong></td>
+                                <td style="text-align:center;">
+                                    <?php if ($editing): ?>
+                                        <input type="number" class="qty-input" id="qty_<?= $part['id'] ?>" value="<?= $part['quantity'] ?>" min="0">
+                                    <?php else: ?>
+                                        <span class="qty <?= $qty_class ?>"><?= number_format($part['quantity']) ?></span>
+                                    <?php endif; ?>
+                                </td>
+                                <td style="text-align:center;">
+                                    <?php if ($editing): ?>
+                                        <input type="number" class="qty-input" id="min_<?= $part['id'] ?>" value="<?= $part['min_stock'] ?>" min="0" style="width:60px;">
+                                    <?php else: ?>
+                                        <?= number_format($part['min_stock']) ?>
+                                    <?php endif; ?>
+                                </td>
+                                <td style="text-align:center;"><?= $part['unit'] ?></td>
+                                <td style="text-align:center;">
+                                    <?php if ($editing): ?>
+                                        <button class="save-btn" onclick="saveFinalPart(<?= $part['id'] ?>)">💾</button>
+                                        <button class="cancel-btn" onclick="location.href='index.php?page=inventory'">✕</button>
+                                    <?php else: ?>
+                                        <button class="edit-btn" onclick="location.href='index.php?page=inventory&edit=<?= $part['id'] ?>'">✏️</button>
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php else: ?>
+                        <tr class="empty-row">
+                            <td colspan="6">هیچ قطعه نهایی ثبت نشده است</td>
+                        </tr>
+                    <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
+        
     </div>
 </div>
+
+<script>
+// ===== ذخیره موجودی قطعه نهایی =====
+function saveFinalPart(id) {
+    const qty = document.getElementById('qty_' + id).value;
+    const min = document.getElementById('min_' + id).value;
+    
+    if (qty === '' || min === '') {
+        alert('لطفاً مقادیر را وارد کنید');
+        return;
+    }
+    
+    fetch('pages/update_final_part.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ 
+            id: id, 
+            quantity: parseInt(qty), 
+            min_stock: parseInt(min) 
+        })
+    })
+    .then(response => response.json())
+    .then(data => {
+        if (data.success) {
+            location.href = 'index.php?page=inventory&success=1&msg=' + encodeURIComponent('موجودی با موفقیت به‌روز شد');
+        } else {
+            alert('خطا در به‌روزرسانی: ' + data.message);
+        }
+    })
+    .catch(error => {
+        alert('خطا در ارتباط با سرور');
+    });
+}
+</script>
